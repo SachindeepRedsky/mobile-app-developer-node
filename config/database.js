@@ -6,6 +6,9 @@ module.exports = function (dataBaseType) {
 		port: process.env.DB_PORT,
 		dialect: 'mysql',
 		//operatorsAliases: false,
+		dialectOptions: {
+			allowPublicKeyRetrieval: true,
+		},
 		operatorsAliases : 0,
 		logging: false,
 		pool: {
