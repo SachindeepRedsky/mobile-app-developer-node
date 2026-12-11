@@ -77,4 +77,9 @@ var config = {
     },
 
 }
-module.exports = config[env]
+const selectedConfig = config[env];
+selectedConfig.googleWebClientId =
+	process.env.GOOGLE_WEB_CLIENT_ID ||
+	"825463444635-lko0n7u1hovgbgrch746qh80ucn7bc3o.apps.googleusercontent.com";
+
+module.exports = selectedConfig;

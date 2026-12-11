@@ -6,7 +6,9 @@ var dateformat = require("dateformat");
 var currentDate = new Date();
 var fs = require("fs");
 var nodemailer = require("nodemailer");
-// const appleSignin = require('apple-signin-auth');
+const appleSignin = require('apple-signin-auth');
+const { OAuth2Client } = require('google-auth-library');
+const googleAuthClient = new OAuth2Client();
 var Op = Sequelize.Op;
 module.exports = function (model, config) {
   //   console.log("🚀 ~ model:", model)
@@ -417,202 +419,316 @@ module.exports = function (model, config) {
     }
   };
 
-  module.appleLogin = async function (req, res) {
-    var successMessage = {
-      status: "success",
-      message: "",
-      image_url: "",
-      data: {},
-    };
-    var failedMessage = { status: "fail", message: "", data: {} };
-
-    try {
-      const { social_unique_login_id, email, firstName, lastName } = req.body;
-
-      // // Verify the Apple ID token
-      // const appleResponse = await appleSignin.verifyIdToken(id_token, {
-      //   audience: config.apple_client_id, // Your Apple Client ID
-      //   ignoreExpiration: false,
-      // });
-      if (!social_unique_login_id) {
-        failedMessage.message = "Please provide the social_unique_login_id.";
-        return res.send(failedMessage);
-      }
-      const socialUniqueLoginId = social_unique_login_id;
-      const loginDetail = await model.User.findOne({
-        where: {
-          social_unique_login_id: socialUniqueLoginId,
-          role: "user",
-          is_deleted: "0",
-        },
-        raw: true,
-      });
-
-      if (loginDetail) {
-        const token = jwt.sign({ data: loginDetail.id }, config.jwt_secret, {
-          expiresIn: config.jwt_expire,
-        });
-
-        await model.User.update(
-          { jwtLoginToken: token, verified: true, is_login: "1" },
-          {
-            where: {
-              social_unique_login_id: socialUniqueLoginId,
-              role: "user",
-            },
-          }
-        );
-        loginDetail.jwtLoginToken = token;
-        successMessage.data = loginDetail ? loginDetail : {};
-        successMessage.message = "Logged in successfully";
-        return res.send(successMessage);
-      } else {
-        if (email) {
-          const emailExist = await model.User.findOne({
-            where: { email: email, role: "user", is_deleted: "0" },
-          });
-
-          if (emailExist) {
-            failedMessage.message = "This email ID already exists.";
-            return res.send(failedMessage);
-          }
-        }
-
-        const userData = {
-          firstName: firstName ? firstName : "",
-          lastName: lastName ? lastName : "",
-          email: email ? email : "",
-          social_unique_login_id: socialUniqueLoginId,
-          isLogin: "1",
-          loginType: "apple",
-          verified: true,
-          role: "user",
-          updated_at: new Date(),
-        };
-
-        const loginDetails = await model.User.create(userData);
-        if (loginDetails) {
-          const token = jwt.sign({ data: loginDetails.id }, config.jwt_secret, {
-            expiresIn: config.jwt_expire,
-          });
-
-          await model.User.update(
-            { jwtLoginToken: token },
-            { where: { id: loginDetails.id, role: "user" } }
-          );
-          loginDetails.jwtLoginToken = token;
-
-          successMessage.image_url = config.baseUrl;
-          successMessage.data = loginDetails ? loginDetails : {};
-          successMessage.message = "Register successfully";
-          return res.send(successMessage);
-        } else {
-          failedMessage.message = "User Detail not created.";
-          return res.send(failedMessage);
-        }
-      }
-    } catch (error) {
-      console.log("appleLogin:::::::::::::::>>>>error: ", error);
-      failedMessage.message = "Something went wrong, please try again";
-      return res.send(failedMessage);
-    }
+  
+module.appleLogin = async function (req, res) {
+  const successMessage = {
+    status: "success",
+    message: "",
+    image_url: "",
+    data: {},
   };
 
+  const failedMessage = {
+    status: "fail",
+    message: "",
+    data: {},
+  };
+
+  try {
+    const {
+      social_unique_login_id,
+      identityToken,
+      firstName,
+      lastName,
+    } = req.body;
+
+    // 1. Validate required fields
+    if (!identityToken || !social_unique_login_id) {
+      failedMessage.message =
+        "Apple identity token and user ID are required.";
+
+      return res.send(failedMessage);
+    }
+
+    // 2. Verify Apple Identity Token
+    let appleResponse;
+
+    try {
+      appleResponse = await appleSignin.verifyIdToken(
+        identityToken,
+        {
+          audience: "com.bbites",
+          ignoreExpiration: false,
+        }
+      );
+    } catch (error) {
+      console.log("Apple Token Verification Failed:", error.message);
+
+      failedMessage.message = "Invalid or expired Apple token.";
+
+      return res.send(failedMessage);
+    }
+
+    // 3. Get verified Apple User ID
+    const appleUserId = appleResponse.sub;
+
+    // Never trust user ID received from frontend
+    if (appleUserId !== social_unique_login_id) {
+      failedMessage.message = "Apple user verification failed.";
+
+      return res.send(failedMessage);
+    }
+
+    // 4. Get email from verified Apple token
+    const verifiedEmail = appleResponse.email || "";
+
+    // 5. Find existing Apple user
+    let loginDetail = await model.User.findOne({
+      where: {
+        social_unique_login_id: appleUserId,
+        role: "user",
+        is_deleted: "0",
+      },
+      raw: true,
+    });
+
+    // 6. Existing user login
+    if (loginDetail) {
+      const token = jwt.sign(
+        { data: loginDetail.id },
+        config.jwt_secret,
+        { expiresIn: config.jwt_expire }
+      );
+
+      await model.User.update(
+        {
+          jwtLoginToken: token,
+          verified: true,
+          is_login: "1",
+        },
+        {
+          where: {
+            id: loginDetail.id,
+            role: "user",
+          },
+        }
+      );
+
+      loginDetail.jwtLoginToken = token;
+
+      successMessage.data = loginDetail;
+      successMessage.message = "Logged in successfully";
+
+      return res.send(successMessage);
+    }
+
+    // 7. Check existing email
+    if (verifiedEmail) {
+      const emailExist = await model.User.findOne({
+        where: {
+          email: verifiedEmail,
+          role: "user",
+          is_deleted: "0",
+        },
+      });
+
+      if (emailExist) {
+        failedMessage.message =
+          "This email ID already exists. Please login with your existing account.";
+
+        return res.send(failedMessage);
+      }
+    }
+
+    // 8. Create new user
+    const userData = {
+      firstName: firstName || "",
+      lastName: lastName || "",
+      email: verifiedEmail,
+      social_unique_login_id: appleUserId,
+      isLogin: "1",
+      loginType: "apple",
+      verified: true,
+      role: "user",
+      updated_at: new Date(),
+    };
+
+    const loginDetails = await model.User.create(userData);
+
+    if (!loginDetails) {
+      failedMessage.message = "User Detail not created.";
+
+      return res.send(failedMessage);
+    }
+
+    // 9. Generate JWT
+    const token = jwt.sign(
+      { data: loginDetails.id },
+      config.jwt_secret,
+      { expiresIn: config.jwt_expire }
+    );
+
+    await model.User.update(
+      { jwtLoginToken: token },
+      {
+        where: {
+          id: loginDetails.id,
+          role: "user",
+        },
+      }
+    );
+
+    loginDetails.jwtLoginToken = token;
+
+    successMessage.image_url = config.baseUrl;
+    successMessage.data = loginDetails;
+    successMessage.message = "Register successfully";
+
+    return res.send(successMessage);
+
+  } catch (error) {
+    console.log("appleLogin Error:", error);
+
+    failedMessage.message =
+      "Something went wrong, please try again";
+
+    return res.send(failedMessage);
+  }
+};
+
+
   module.googleLogin = async function (req, res) {
-    // console.log("API googleLogin req.body: ", req.body);
-    var successMessage = {
+    const successMessage = {
       status: "success",
       message: "",
       image_url: "",
       data: {},
     };
-    var failedMessage = { status: "fail", message: "", data: {} };
-    // googleLoginWebUrl: '813216137488-v3m7are7ds9tchfir4tpf5bb44j1ef8k.apps.googleusercontent.com',
+    const failedMessage = { status: "fail", message: "", data: {} };
+    const idToken = req.body && req.body.idToken;
+
+    if (typeof idToken !== "string" || !idToken) {
+      failedMessage.message = "Please provide a Google ID token.";
+      return res.status(400).send(failedMessage);
+    }
+
+    if (!config.googleWebClientId) {
+      failedMessage.message = "Google sign-in is not configured.";
+      return res.status(500).send(failedMessage);
+    }
+
+    let payload;
+    try {
+      const ticket = await googleAuthClient.verifyIdToken({
+        idToken,
+        audience: config.googleWebClientId,
+      });
+      payload = ticket.getPayload();
+    } catch (error) {
+      failedMessage.message = "Invalid Google ID token.";
+      return res.status(401).send(failedMessage);
+    }
+
+    const googleUserId =
+      typeof payload?.sub === "string" ? payload.sub.trim() : "";
+    const email =
+      typeof payload?.email === "string"
+        ? payload.email.trim().toLowerCase()
+        : "";
+
+    if (!googleUserId || !email || payload?.email_verified !== true) {
+      failedMessage.message =
+        "Google did not provide a verified user ID and email.";
+      return res.status(401).send(failedMessage);
+    }
+
+    const firstName = payload.given_name || "";
+    const lastName = payload.family_name || "";
 
     try {
-      var socialUniqueLoginId = req.body.social_unique_login_id;
-      var emailId = req.body.email;
-      var loginDetail = await model.User.findOne({
+      let user = await model.User.findOne({
         where: {
-          social_unique_login_id: socialUniqueLoginId,
-          email: emailId,
+          social_unique_login_id: googleUserId,
+          loginType: "google",
           role: "user",
           is_deleted: "0",
         },
-        raw: true,
       });
 
-      if (loginDetail) {
-        var token = jwt.sign({ data: loginDetail.id }, config.jwt_secret, {
-          expiresIn: config.jwt_expire,
+      let isNewUser = false;
+      if (!user) {
+        user = await model.User.findOne({
+          where: {
+            email,
+            role: "user",
+            is_deleted: "0",
+          },
         });
-        // const random4digitNumber = generateRandom4DigitNumber();
-        await model.User.update(
-          { jwtLoginToken: token, is_login: "1" },
-          {
-            where: {
-              social_unique_login_id: socialUniqueLoginId,
-              role: "user",
-            },
-          }
-        );
-        loginDetail.jwtLoginToken = token;
-        // successMessage.image_url = config.baseUrl;
-        successMessage.data = loginDetail ? loginDetail : {};
-        successMessage.message = "Logged in successfully";
-        return res.send(successMessage);
-      } else {
-        var emailExist = await model.User.findOne({
-          where: { email: emailId, role: "user", is_deleted: "0" },
-        });
-        if (emailExist) {
-          failedMessage.message = "This email ID already exists.";
-          return res.send(failedMessage);
+
+        if (user && user.loginType !== "google") {
+          failedMessage.message =
+            "An account with this email already exists. Please sign in using your existing method.";
+          return res.status(409).send(failedMessage);
         }
 
-        var userData = {
-          firstName: req.body.firstName,
-          lastName: req.body.lastName,
-          email: emailId,
-          social_unique_login_id: socialUniqueLoginId,
-          isLogin: "1",
-          loginType: "google",
-          verified: true,
-          role: "user",
-          // device_type: req.body.device_type,
-          // device_token: req.body.device_token,
-          updated_at: new Date(),
-        };
-        // console.log("🚀 ~ userData:", userData)
-        var loginDetails = await model.User.create(userData);
-        if (loginDetails) {
-          var token = jwt.sign({ data: loginDetails.id }, config.jwt_secret, {
-            expiresIn: config.jwt_expire,
+        if (user) {
+          await user.update({
+            firstName: firstName || user.firstName || "",
+            lastName: lastName || user.lastName || "",
+            email,
+            social_unique_login_id: googleUserId,
+            verified: true,
+            isLogin: "1",
           });
-          await model.User.update(
-            { jwtLoginToken: token },
-            { where: { id: loginDetails.id, role: "user" } }
-          );
-          loginDetails.jwtLoginToken = token;
-
-          if (loginDetails != null) {
-            successMessage.image_url = config.baseUrl;
-            successMessage.data = loginDetails ? loginDetails : {};
-            successMessage.message = "Register successfully";
-            return res.send(successMessage);
-          } else {
-            failedMessage.message = "Login details incorrect, please try again";
-            return res.send(failedMessage);
-          }
         } else {
-          failedMessage.message = "User Detail not created.";
-          return res.send(failedMessage);
+          user = await model.User.create({
+            firstName,
+            lastName,
+            email,
+            social_unique_login_id: googleUserId,
+            isLogin: "1",
+            loginType: "google",
+            verified: true,
+            role: "user",
+          });
+          isNewUser = true;
         }
+      } else {
+        await user.update({
+          firstName: firstName || user.firstName || "",
+          lastName: lastName || user.lastName || "",
+          email,
+          verified: true,
+          isLogin: "1",
+        });
       }
+
+      const jwtLoginToken = jwt.sign(
+        { data: user.id },
+        config.jwt_secret,
+        { expiresIn: config.jwt_expire }
+      );
+      await user.update({ jwtLoginToken, isLogin: "1" });
+
+      successMessage.data = user.get({ plain: true });
+      successMessage.data.jwtLoginToken = jwtLoginToken;
+      successMessage.message = isNewUser
+        ? "Register successfully"
+        : "Logged in successfully";
+      return res.send(successMessage);
     } catch (error) {
-      console.log("googleLogin:::::::::::::::>>>>error: ", error);
-      failedMessage.message = "Something went wrong, please try again";
-      return res.send(failedMessage);
+      if (
+        error.name === "SequelizeUniqueConstraintError" ||
+        (error.original && error.original.code === "ER_DUP_ENTRY")
+      ) {
+        failedMessage.message =
+          "An account with this email already exists. Please sign in using your existing method.";
+        return res.status(409).send(failedMessage);
+      }
+
+      console.error("googleLogin failed:", error.message);
+      failedMessage.message = "Google sign-in failed. Please try again.";
+      return res.status(500).send(failedMessage);
     }
   };
 
